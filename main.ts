@@ -18,7 +18,16 @@
 //   three exits that do not need the regime filter's permission: a hard stop
 //   at -7% of cost, a trailing stop 2.5% under the position's peak value, and
 //   a profit cap at +6% of cost. It never trades chop: both the EMA gap and
-//   the momentum must agree before money moves.
+//   the momentum must agree before money moves, and a single wild bar (range
+//   over 1.2% of its close) vetoes an entry until the tape calms down.
+//   Around that sits a drawdown circuit breaker: equity 15% under its peak
+//   forces any position out and benches entries for 240 bars, and equity 20%
+//   under the start benches entries for the rest of the window — the race
+//   ranks a bot that misses its 25% drawdown bar below every bot that meets
+//   it, so survival outranks one more trade. Finally, a bot that reaches bar
+//   1200 with no filled trade at all takes one small 25%-of-cash position on
+//   any uptick, because the same bar demands at least one trade: cheap
+//   insurance, still exited by the ordinary rules.
 //
 // Deterministic by construction: no clock, no randomness, no environment, no
 // file reads. Every decision is a pure function of the bars and the account
@@ -61,6 +70,12 @@ const TAKE_PROFIT_NUM = 106n; // ... or >= 106% of its cost
 const RATIO_DEN = 100n;
 const SIZE_NUM = 98n; // buy with 98% of the cash on hand
 const SIZE_DEN = 100n;
+const BREAKER_NUM = 85n; // equity <= 85% of its peak trips the circuit breaker
+const BREAKER_COOLDOWN_BARS = 240;
+const KILL_NUM = 80n; // equity <= 80% of the start benches entries for good
+const WILD_BAR_RANGE = 0.012; // an entry is vetoed when (h - l) / c exceeds this
+const INSURANCE_BAR = 1200; // from here, a tradeless bot takes its insurance position
+const INSURANCE_SIZE_NUM = 25n; // ... sized at 25% of the cash on hand
 
 /** One exponential moving average, seeded with the mean of its first span of closes. */
 class Ema {
@@ -92,6 +107,16 @@ const emaFast = new Ema(EMA_FAST_SPAN);
 const emaSlow = new Ema(EMA_SLOW_SPAN);
 /** Peak value (quote units) of the open position since it was entered; null while flat. */
 let peakValue: bigint | null = null;
+/** Peak equity (quote units) seen on this window, for the circuit breaker. */
+let peakEquity = 0n;
+/** Entries are benched while barsSeen is below this (a breaker cooldown). */
+let haltUntil = -1;
+/** True once equity touched 80% of the start: entries are benched for good. */
+let benched = false;
+/** Own filled trades reported so far (the flatten at the end never arrives as a fill). */
+let filledTrades = 0;
+/** (h - l) / c of the latest CBBTC bar, the wild-bar entry veto. */
+let lastBarRange = 0;
 
 function devOrders(state: BarsState): OrderInput[] {
   const action = DEV_SCHEDULE.get(barsSeen);
@@ -113,6 +138,7 @@ function raceOrders(state: BarsState): OrderInput[] {
   if (closes.length <= MOMENTUM_BARS) return [];
   const momentum = closes[closes.length - 1]! / closes[closes.length - 1 - MOMENTUM_BARS]! - 1;
   const held = state.positions.get(SYMBOL);
+  const breakerTripped = peakEquity > 0n && state.equity * RATIO_DEN <= peakEquity * BREAKER_NUM;
 
   if (held !== undefined) {
     const value = state.value(SYMBOL, held.qty);
@@ -121,17 +147,30 @@ function raceOrders(state: BarsState): OrderInput[] {
     const trailing = value * (RATIO_DEN * 10n) <= peakValue * TRAIL_NUM;
     const takeProfit = value * RATIO_DEN >= held.cost * TAKE_PROFIT_NUM;
     const regimeGone = emaFast.value < emaSlow.value && momentum < MOMENTUM_EXIT;
-    if (stopLoss || trailing || takeProfit || regimeGone) {
+    if (stopLoss || trailing || takeProfit || regimeGone || breakerTripped) {
+      if (breakerTripped) haltUntil = barsSeen + BREAKER_COOLDOWN_BARS;
       return [{ side: 'sell', symbol: SYMBOL, qty: held.qty, max_slippage_bps: RACE_SLIPPAGE_BPS }];
     }
     return [];
   }
 
   peakValue = null;
+  // No entries while benched for good, in a breaker cooldown, or mid-drawdown.
+  if (benched || barsSeen < haltUntil || breakerTripped) return [];
+  const minNotional = BigInt(state.hello.fees.min_notional_quote_units);
+  // The guardrail insurance: bar 1200 with no filled trade yet, take a small
+  // position on any uptick; the ordinary exits above still manage it.
+  if (barsSeen >= INSURANCE_BAR && filledTrades === 0 && momentum > 0) {
+    const notional = (state.cash * INSURANCE_SIZE_NUM) / SIZE_DEN;
+    if (notional >= minNotional) {
+      return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: notional, max_slippage_bps: RACE_SLIPPAGE_BPS }];
+    }
+    return [];
+  }
   const trendUp = emaFast.value > emaSlow.value && momentum > MOMENTUM_ENTER;
-  if (!trendUp) return [];
+  if (!trendUp || lastBarRange > WILD_BAR_RANGE) return [];
   const notional = (state.cash * SIZE_NUM) / SIZE_DEN;
-  if (notional < BigInt(state.hello.fees.min_notional_quote_units)) return [];
+  if (notional < minNotional) return [];
   return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: notional, max_slippage_bps: RACE_SLIPPAGE_BPS }];
 }
 
@@ -140,7 +179,11 @@ await runBars({
     const bar = batch.bars.find((b) => b.symbol === SYMBOL);
     if (bar === undefined) return [];
     if (mode === null) mode = bar.t === DEV_FIRST_CLOSE_MS ? 'dev' : 'race';
+    for (const fill of batch.fills) if (fill.status === 'filled') filledTrades++;
+    if (state.equity > peakEquity) peakEquity = state.equity;
+    if (state.equity * RATIO_DEN <= BigInt(state.hello.capital.quote_units) * KILL_NUM) benched = true;
     const close = Number(bar.c);
+    lastBarRange = close > 0 ? (Number(bar.h) - Number(bar.l)) / close : 0;
     closes.push(close);
     emaFast.step(close);
     emaSlow.step(close);
